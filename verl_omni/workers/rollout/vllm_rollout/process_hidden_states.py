@@ -11,23 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Runtime monkey-patches that teach vLLM-Omni's AR path to return the
-thinker's last-layer, post-final-norm hidden states (the exact tensor
-``model.compute_logits`` consumes) for full-vocabulary OPD.
+"""Opt-in thinker hidden-state returns for full-vocabulary OPD teacher rollouts.
 
-The per-request payloads ride the existing ``multimodal_output`` channel under
-the key ``"teacher_hidden_states"``, so no new wire fields are needed:
+Two transports are supported, selected by the installed vllm-omni:
 
-    runner   : hidden per request -> OmniModelRunnerOutput.multimodal_outputs
-    scheduler: -> OmniEngineCoreOutput.multimodal_output
-    processor: -> OmniRequestState.mm_accumulated
-    client   : -> CompletionOutput.multimodal_output["teacher_hidden_states"]
+* Native (vLLM-Omni >= the Model Runner V1 removal): the typed per-request
+  ``OmniEngineCoreRequest.return_hidden_states`` field, lifted from
+  ``SamplingParams.extra_args["return_hidden_states"]`` by the ingress
+  builder and honored by the shared ``worker_v2`` AR runner. The per-request
+  payload arrives on ``CompletionOutput.multimodal_output["hidden_states"]``.
+* Legacy (vLLM 0.33-era pin): runtime monkey-patches over the V1
+  ``GPUARModelRunner``/``NPUARModelRunner`` classes, delivering the same
+  tensor under ``multimodal_output["teacher_hidden_states"]``.
 
-Chunked prefill is not supported (a request with unscheduled prompt tokens
-raises). With the omni prefix cache enabled, requests resuming from a cached
-prefix get their full-prompt hidden states rebuilt from the cache. Graph-mode
-and sequence-parallel tail padding is stripped before the hidden states are
-validated and sliced.
+In both cases the tensor is the thinker's last-layer, post-final-norm hidden
+states — the exact tensor ``model.compute_logits`` consumes. Chunked prefill
+is rejected, and (native transport) prefix-cache resumes without a
+full-prompt rebuild are rejected as well.
 """
 
 import logging
@@ -36,38 +36,77 @@ import torch
 
 logger = logging.getLogger(__file__)
 
-# Key under which the hidden states ride the multimodal_output channel.
+# Key under which the native transport rides the multimodal_output channel.
+NATIVE_HIDDEN_STATES_KEY = "hidden_states"
+# Legacy V1-patch channel key.
 TEACHER_HIDDEN_STATES_KEY = "teacher_hidden_states"
-# Flag key carried on the request's SamplingParams.extra_args.
+# Flag key carried on the request's SamplingParams.extra_args; the native
+# ingress builder lifts it onto the typed wire field.
 RETURN_FLAG_KEY = "return_hidden_states"
 
 _applied = False
+_native_transport: bool | None = None
+
+
+def native_hidden_states_transport() -> bool:
+    """True when the installed vllm-omni serves the typed opt-in natively."""
+    global _native_transport
+    if _native_transport is None:
+        try:
+            from vllm_omni.engine import OmniEngineCoreRequest
+
+            field_names = getattr(OmniEngineCoreRequest, "__struct_fields__", ())
+            _native_transport = "return_hidden_states" in field_names
+        except ImportError:
+            _native_transport = False
+    return _native_transport
 
 
 def request_wants_hidden_states(runner, req_id: str) -> bool:
     """True when the request opted in via ``SamplingParams.extra_args``."""
-    req_state = runner.requests.get(req_id)
+    req_state = runner.requests.get(req_id) if hasattr(runner, "requests") else None
     params = getattr(req_state, "sampling_params", None)
     extra = getattr(params, "extra_args", None)
     return bool(isinstance(extra, dict) and extra.get(RETURN_FLAG_KEY))
 
 
 def apply_hidden_states_patches() -> None:
-    """Install the hidden-state output channel patches (idempotent)."""
+    """Install the hidden-state output channel patches (idempotent).
+
+    On vllm-omni builds with the native typed opt-in this is a no-op. On the
+    legacy V1-runner pin the monkey-patches below are installed. On anything
+    else it fails loudly: a silent no-op would surface much later as
+    "Teacher returned no teacher_hidden_states" (issue #919).
+    """
     global _applied
     if _applied:
         return
 
+    if native_hidden_states_transport():
+        _applied = True
+        logger.info("vllm_omni native per-request hidden-state opt-in detected; no patches needed")
+        return
+
+    v1_runner_found = False
     try:
         from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
     except ImportError:
         pass  # non-CUDA deployment; the NPU patch below still applies
     else:
         _patch_runner(GPUARModelRunner)
+        v1_runner_found = True
 
-    _patch_npu_runner()
+    v1_runner_found |= _patch_npu_runner()
+    if not v1_runner_found:
+        raise RuntimeError(
+            "verl_omni hidden-state teacher channel: the installed vllm-omni exposes neither the "
+            "native per-request return_hidden_states opt-in (OmniEngineCoreRequest field on the "
+            "worker_v2 AR runner) nor the legacy V1 AR runners to patch. Full-vocabulary OPD "
+            "cannot run. Upgrade vllm-omni past the Model Runner V1 removal, or pin the "
+            "vLLM 0.33.0-era revision verl_omni was validated with."
+        )
     _applied = True
-    logger.info("vllm_omni hidden-states patches applied")
+    logger.info("vllm_omni hidden-states patches applied (legacy V1 runner transport)")
 
 
 def _is_step_hidden_states(hidden_states, scheduler_output) -> bool:
@@ -87,19 +126,16 @@ def _strip_padding(hidden_states, scheduler_output) -> torch.Tensor:
     return hidden_states[:total]
 
 
-def _patch_npu_runner() -> None:
+def _patch_npu_runner() -> bool:
     """Patch the Ascend AR runner, which builds OmniModelRunnerOutput inline.
 
-    NPUARModelRunner.sample_tokens clears ``execute_model_state`` and returns
-    either an OmniModelRunnerOutput or an AsyncGPUModelRunnerOutput wrapper.
-    We peek the state first (passing through when the engine did not opt in),
-    call the original, then attach the per-request hidden payloads to the
-    inner model_runner_output.
+    Returns True when the NPU runner was found and patched, False on
+    non-Ascend deployments.
     """
     try:
         from vllm_omni.platforms.npu.worker.npu_ar_model_runner import NPUARModelRunner
     except ImportError:
-        return  # non-Ascend deployment
+        return False  # non-Ascend deployment
 
     original_sample = NPUARModelRunner.sample_tokens
 
@@ -147,6 +183,7 @@ def _patch_npu_runner() -> None:
         return output
 
     NPUARModelRunner.sample_tokens = _sample_with_hidden_states
+    return True
 
 
 def _patch_runner(runner_cls: type) -> None:
@@ -282,7 +319,10 @@ def _merge_into_multimodal_outputs(output, hidden_payloads: dict[str, dict]) -> 
 
 
 def extract_hidden_states(req_output) -> object:
-    """Read the hidden states off a client-facing OmniRequestOutput."""
+    """Read the hidden states off a client-facing OmniRequestOutput.
+
+    Checks the native transport key first, then the legacy patch key.
+    """
     outputs = getattr(req_output, "outputs", None)
     if not outputs:
         return None
@@ -290,8 +330,14 @@ def extract_hidden_states(req_output) -> object:
     if mm is None:
         return None
     try:
+        hidden = mm.get(NATIVE_HIDDEN_STATES_KEY)
+        if hidden is not None:
+            return hidden
         return mm.get(TEACHER_HIDDEN_STATES_KEY)
     except AttributeError:
         if isinstance(mm, dict):
+            hidden = mm.get(NATIVE_HIDDEN_STATES_KEY)
+            if hidden is not None:
+                return hidden
             return mm.get(TEACHER_HIDDEN_STATES_KEY)
         return None

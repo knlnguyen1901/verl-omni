@@ -51,13 +51,20 @@ _NPU_WORKER_EXTENSION = "verl_omni.workers.rollout.vllm_rollout.npu_utils.vLLMOm
 
 
 def _diffusion_ingress_allowed_fields() -> frozenset[str]:
-    """Mirror vllm-omni's diffusion ingress allowlist.
+    """vllm-omni's diffusion ingress allowlist.
 
     The ingress validator rejects every field without an owner, and LLM-only
-    OmniEngineArgs fields have none on diffusion stages — this mirror is what
-    strips them. TODO (mike): drop the hand-copy once upstream exposes the
-    diffusion ingress allowlist as a public getter.
+    OmniEngineArgs fields have none on diffusion stages — this set is what
+    strips them. Newer vllm-omni exposes the validator's own allowlist as the
+    public ``diffusion_ingress_allowed_fields`` getter (single source of
+    truth); the hand-copy below remains only for the older pinned revision.
     """
+    import vllm_omni.config.omni_config as omni_config_mod
+
+    public_getter = getattr(omni_config_mod, "diffusion_ingress_allowed_fields", None)
+    if callable(public_getter):
+        return frozenset(public_getter())
+
     from dataclasses import fields
     from typing import Any, cast
 
