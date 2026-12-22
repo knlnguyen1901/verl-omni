@@ -1,6 +1,6 @@
 # GPU Smoke Tests
 
-Last updated: 12/18/2026.
+Last updated: 12/22/2026.
 
 GPU smoke tests validate GPU-only trainer, rollout, worker, reward, and
 agent-loop paths with small workloads. They are intentionally lightweight: use
@@ -113,7 +113,7 @@ Smoke tests need a working CUDA environment, Ray, and the pinned `verl` /
 `vllm-omni` dependencies. From the repo root:
 
 ```bash
-uv pip install vllm==0.33.0 --torch-backend=auto
+uv pip install vllm==0.34.0 --torch-backend=auto
 uv pip install -e ".[gpu,dev,audio,omni,ocr,veomni]" --torch-backend=auto
 ```
 

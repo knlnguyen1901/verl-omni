@@ -1,6 +1,6 @@
 # Installation
 
-Last updated: 12/16/2026
+Last updated: 12/22/2026
 
 For Ascend NPU, see the {doc}`NPU installation guide <install_npu>`. For AMD GPU, see the {doc}`ROCm installation guide <install_rocm>`. For Intel GPU, see the {doc}`Intel GPU installation guide <install_xpu>`. For Cambricon MLU, see the {doc}`MLU installation guide <install_mlu>`.
 
@@ -50,7 +50,7 @@ source .venv/bin/activate
 2. Install vLLM
 
 ```bash
-uv pip install vllm==0.33.0 --torch-backend=auto
+uv pip install vllm==0.34.0 --torch-backend=auto
 ```
 
 3. Install the rollout engine and training stack
